@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Automatic Counter</title>
+    <!-- CDN for Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Using the 'Inter' font -->
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f7f7;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }
+        /* Style for the main card to look good on screen */
+        #app-container {
+            width: 100%;
+            max-width: 420px;
+            margin: 1rem;
+        }
+    </style>
+</head>
+<body>
+
+<div id="app-container" class="bg-white p-6 md:p-8 rounded-2xl shadow-2xl border border-gray-100">
+    <!-- Updated H1 title -->
+    <h1 class="text-3xl font-extrabold text-gray-800 mb-2 text-center">Participate Counter</h1>
+    <!-- Updated description -->
+    <p class="text-sm text-gray-500 mb-6 text-center">This counter advances automatically every two minutes. Your participation is viewing the live count!</p>
+
+    <div id="count-display" class="bg-fuchsia-600 text-white p-6 rounded-xl mb-6 text-center shadow-lg transform transition-all duration-300">
+        <!-- Initial load message -->
+        <p class="text-lg font-medium opacity-75">Loading...</p>
+        <p class="text-6xl md:text-8xl font-black mt-2">...</p>
+    </div>
+    
+    <!-- User ID info -->
+    <p id="user-info" class="text-xs text-center text-gray-400 mb-6">Your ID: <span id="user-id-span"></span></p>
+
+    <!-- Recent Activity -->
+    <div class="pt-4 border-t border-gray-200">
+        <h2 class="text-lg font-semibold text-gray-700 mb-3">Recent Activity:</h2>
+        <div id="history-list" class="space-y-3 max-h-48 overflow-y-auto">
+            <!-- History loads here -->
+            <p class="text-gray-400 text-sm">No activity yet.</p>
+        </div>
+    </div>
+</div>
+
+<!-- Firebase CDN imports (MUST be type="module") -->
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, onSnapshot, updateDoc, increment, getDoc, setDoc, serverTimestamp, setLogLevel, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // Enable debug logging for Firestore
+    setLogLevel('Debug');
+
+    // Required global variables provided by the environment
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+    // Initialize Firebase
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const auth = getAuth(app);
+
+    const COUNTER_DOC_PATH = `/artifacts/${appId}/public/data/counting_game/counter_state`;
+    const INITIAL_COUNT = 100; // Count will start from 101, so initial value is 100
+
+    // Auto-update interval (2 minutes)
+    const UPDATE_INTERVAL_MINUTES = 2;
+    const UPDATE_INTERVAL_MS = UPDATE_INTERVAL_MINUTES * 60 * 1000;
+
+    // DOM elements
+    const countDisplay = document.querySelector('#count-display .text-6xl');
+    const statusText = document.querySelector('#count-display .text-lg');
+    // Button elements are removed as the app is now purely automatic
+    const historyList = document.getElementById('history-list');
+    const userIdSpan = document.getElementById('user-id-span');
+
+    let isAuthReady = false;
+    let userId = null;
+    let currentCount = INITIAL_COUNT;
+
+    // Firebase Authentication Handler
+    onAuthStateChanged(auth, async (user) => {
+        if (user) {
+            userId = user.uid;
+            userIdSpan.textContent = userId;
+            isAuthReady = true;
+            console.log("Authentication successful. User ID:", userId);
+            statusText.textContent = "Automatic counter active.";
+            
+            // Start listening for data and checking for automatic increment after authentication
+            listenForCountUpdates();
+        } else {
+            // If user is not signed in, use custom token or anonymous sign-in
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Firebase Sign-In Error:", error);
+                statusText.textContent = "Sign-in Error.";
+            }
+        }
+    });
+
+    /**
+     * Checks for auto-increment every 2 minutes and updates the count if necessary.
+     */
+    async function checkForAutoIncrement() {
+        if (!isAuthReady) return;
+
+        const counterRef = doc(db, COUNTER_DOC_PATH);
+
+        try {
+            // Use a Transaction for a safe update
+            await runTransaction(db, async (transaction) => {
+                const docSnap = await transaction.get(counterRef);
+
+                if (!docSnap.exists()) {
+                    // Document doesn't exist, initialization flow will handle it
+                    return; 
+                }
+
+                const data = docSnap.data();
+                const lastAutoUpdateTimestamp = data.last_auto_update_timestamp;
+
+                if (lastAutoUpdateTimestamp) {
+                    const now = Date.now();
+                    const lastUpdateTimeMs = lastAutoUpdateTimestamp.toMillis();
+                    const timeDifference = now - lastUpdateTimeMs;
+                    
+                    // If 2 minutes (or more) have passed
+                    if (timeDifference >= UPDATE_INTERVAL_MS) {
+                        // Calculate how many increments should have occurred
+                        const increments = Math.floor(timeDifference / UPDATE_INTERVAL_MS);
+                        
+                        const newCount = data.current_count + increments;
+                        
+                        const newHistoryEntry = {
+                            count: newCount,
+                            user: "System (Periodic)",
+                            time: new Date().toLocaleTimeString('en-US') + ` (Automatic +${increments})`,
+                        };
+
+                        // Update in the transaction
+                        transaction.update(counterRef, {
+                            current_count: newCount,
+                            last_auto_update_timestamp: serverTimestamp(), // Set new server timestamp
+                            last_updated_by: "System Periodic Increment", 
+                            history: [newHistoryEntry, ...data.history].slice(0, 5) // Add to history
+                        });
+
+                        console.log(`Periodic increment performed. Added ${increments} to count.`);
+                    }
+                }
+            });
+        } catch (e) {
+            console.error("Transaction failed to apply periodic increment: ", e);
+        }
+    }
+
+    /**
+     * Listens for the count state from Firestore and updates the UI.
+     */
+    function listenForCountUpdates() {
+        if (!isAuthReady) return;
+
+        const counterRef = doc(db, COUNTER_DOC_PATH);
+        
+        // Check for auto-increment every 10 seconds
+        setInterval(checkForAutoIncrement, 10000); 
+        // Also check immediately once the app loads
+        checkForAutoIncrement(); 
+
+        onSnapshot(counterRef, (docSnap) => {
+            if (docSnap.exists()) {
+                const data = docSnap.data();
+                currentCount = data.current_count;
+                countDisplay.textContent = currentCount;
+                
+                const lastUpdater = data.last_updated_by;
+                let displayUpdater;
+
+                if (lastUpdater === "System Periodic Increment" || lastUpdater === "System") {
+                    displayUpdater = "System (Automatic)";
+                } else {
+                    // This case should not happen anymore, but keeping it for robustness
+                    displayUpdater = lastUpdater || 'Unknown';
+                }
+
+                statusText.textContent = `Last Number: ${currentCount - 1} | Last Contributor: ${displayUpdater}`;
+
+                // Update history
+                renderHistory(data.history || []);
+
+            } else {
+                // If the document does not exist, create it with the initial value
+                console.log("Counter document does not exist, creating it...");
+                initializeCounter(counterRef);
+            }
+        }, (error) => {
+            console.error("Error listening to count:", error);
+            statusText.textContent = "Error reading data.";
+        });
+    }
+
+    /**
+     * Creates the counter document with an initial value.
+     */
+    async function initializeCounter(ref) {
+        try {
+            await setDoc(ref, {
+                current_count: INITIAL_COUNT,
+                last_updated_by: "System",
+                last_update_timestamp: serverTimestamp(),
+                // Use a timestamp field for periodic check
+                last_auto_update_timestamp: serverTimestamp(), 
+                history: [
+                    { count: INITIAL_COUNT, user: "System (Init)", time: new Date().toLocaleTimeString('en-US') }
+                ]
+            });
+            console.log("Counter initialized successfully.");
+        } catch (error) {
+            console.error("Error initializing counter:", error);
+        }
+    }
+
+    // Removed the manual incrementCount function and button event listener
+
+    /**
+     * Renders the history list.
+     */
+    function renderHistory(history) {
+        historyList.innerHTML = ''; // Clear the list
+        if (history.length === 0) {
+            historyList.innerHTML = '<p class="text-gray-400 text-sm">No activity yet.</p>';
+            return;
+        }
+
+        history.forEach(entry => {
+            const historyItem = document.createElement('div');
+            // Display user ID or "System" name
+            const isSystem = entry.user.includes("System");
+            const displayName = isSystem 
+                                ? "System (Automatic)"
+                                : entry.user.substring(0, 8) + '...';
+
+            historyItem.className = 'flex justify-between items-center bg-gray-50 p-3 rounded-lg border border-gray-200';
+            historyItem.innerHTML = `
+                <span class="text-xl font-bold ${isSystem ? 'text-orange-500' : 'text-indigo-600'}">${entry.count}</span>
+                <div class="text-right">
+                    <p class="text-xs font-medium text-gray-700">By: ${displayName}</p>
+                    <p class="text-xs text-gray-400">${entry.time}</p>
+                </div>
+            `;
+            historyList.appendChild(historyItem);
+        });
+    }
+</script>
+
+</body>
+</html>
+
